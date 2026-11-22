@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { useEffect, useState, useRef, useCallback, useMemo, memo } from 'react';
 import {
   StyleSheet, Text, View, TouchableOpacity, Image,
   PanResponder, Modal, TextInput, KeyboardAvoidingView, Platform,
@@ -44,7 +44,7 @@ function formatPlayerName(packageName?: string): string {
 
 // ─── Time Formatting ─────────────────────────────────────────
 const formatTime = (ms: number): string => {
-  if (typeof ms !== 'number' || isNaN(ms) || ms < 0) return '0:00';
+  if (typeof ms !== 'number' || isNaN(ms) || !isFinite(ms) || ms < 0) return '0:00';
   const totalSeconds = Math.floor(ms / 1000);
   const hours = Math.floor(totalSeconds / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
@@ -56,36 +56,36 @@ const formatTime = (ms: number): string => {
 };
 
 // ─── Minimalist Level Meter (No Gamer Glows) ──────────────────
-function MinimalistLevelMeter({ isPlaying }: { isPlaying: boolean }) {
+const MinimalistLevelMeter = memo(function MinimalistLevelMeter({ isPlaying }: { isPlaying: boolean }) {
   const animValues = useRef([
-    new Animated.Value(4),
-    new Animated.Value(10),
-    new Animated.Value(16),
-    new Animated.Value(8),
+    new Animated.Value(0.25),
+    new Animated.Value(0.6),
+    new Animated.Value(1.0),
+    new Animated.Value(0.5),
   ]).current;
 
   useEffect(() => {
     if (!isPlaying) {
-      animValues.forEach(v => v.setValue(2));
+      animValues.forEach(v => v.setValue(0.15));
       return;
     }
 
     const animations = animValues.map((v, i) => {
-      const minH = 3 + i * 2;
-      const maxH = 14 + (i % 2) * 4;
+      const minS = 0.2 + i * 0.1;
+      const maxS = Math.min(1.0, 0.7 + (i % 2) * 0.3);
       return Animated.loop(
         Animated.sequence([
           Animated.timing(v, {
-            toValue: maxH,
+            toValue: maxS,
             duration: 380 + (i * 110),
             easing: Easing.linear,
-            useNativeDriver: false,
+            useNativeDriver: true,
           }),
           Animated.timing(v, {
-            toValue: minH,
+            toValue: minS,
             duration: 380 + (i * 110),
             easing: Easing.linear,
-            useNativeDriver: false,
+            useNativeDriver: true,
           }),
         ])
       );
@@ -106,7 +106,8 @@ function MinimalistLevelMeter({ isPlaying }: { isPlaying: boolean }) {
           style={[
             styles.meterBar,
             {
-              height: anim,
+              transform: [{ scaleY: anim }],
+              transformOrigin: 'bottom',
               backgroundColor: isPlaying ? COLORS.primary : COLORS.muted,
             },
           ]}
@@ -114,7 +115,7 @@ function MinimalistLevelMeter({ isPlaying }: { isPlaying: boolean }) {
       ))}
     </View>
   );
-}
+});
 
 // ─── PermissionCard ──────────────────────────────────────────
 function PermissionCard() {
@@ -361,7 +362,7 @@ interface PlayerControlsProps {
   onQuickForward: () => void;
 }
 
-function PlayerControls({ state, onQuickRewind, onQuickForward }: PlayerControlsProps) {
+const PlayerControls = memo(function PlayerControls({ state, onQuickRewind, onQuickForward }: PlayerControlsProps) {
   const isPlaying = state === 'playing';
 
   return (
@@ -400,7 +401,7 @@ function PlayerControls({ state, onQuickRewind, onQuickForward }: PlayerControls
       </TouchableOpacity>
     </View>
   );
-}
+});
 
 // ─── ProgressBar ─────────────────────────────────────────────
 interface ProgressBarProps {
@@ -415,7 +416,7 @@ interface ProgressBarProps {
 function ProgressBar({
   displayPosition, duration, onSeekCommit, onSeekStart, onSeekEnd, onTimeTap,
 }: ProgressBarProps) {
-  const trackRef = useRef<any>(null);
+  const trackRef = useRef<React.ElementRef<typeof View> | null>(null);
   const trackLayoutRef = useRef({ width: 0, pageX: 0 });
   const [localPosition, setLocalPosition] = useState(displayPosition);
   const isSeekingRef = useRef(false);
@@ -429,6 +430,9 @@ function ProgressBar({
   const durationRef = useRef(duration);
   durationRef.current = duration;
 
+  const localPositionRef = useRef(localPosition);
+  localPositionRef.current = localPosition;
+
   const panResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
@@ -440,7 +444,9 @@ function ProgressBar({
         if (durationRef.current > 0) {
           const relativeX = evt.nativeEvent.pageX - pageX;
           const pct = Math.max(0, Math.min(1, relativeX / w));
-          setLocalPosition(Math.floor(pct * durationRef.current));
+          const newPos = Math.floor(pct * durationRef.current);
+          localPositionRef.current = newPos;
+          setLocalPosition(newPos);
         }
       });
     },
@@ -449,7 +455,9 @@ function ProgressBar({
       if (!width || durationRef.current <= 0) return;
       const relativeX = evt.nativeEvent.pageX - pageX;
       const pct = Math.max(0, Math.min(1, relativeX / width));
-      setLocalPosition(Math.floor(pct * durationRef.current));
+      const newPos = Math.floor(pct * durationRef.current);
+      localPositionRef.current = newPos;
+      setLocalPosition(newPos);
     },
     onPanResponderRelease: (evt, gesture) => {
       const { width, pageX } = trackLayoutRef.current;
@@ -464,16 +472,17 @@ function ProgressBar({
         const pct = Math.max(0, Math.min(1, relativeX / width));
         targetPos = Math.floor(pct * durationRef.current);
       } else {
-        targetPos = localPosition;
+        targetPos = localPositionRef.current;
       }
       onSeekCommit(targetPos);
+      localPositionRef.current = targetPos;
       setLocalPosition(targetPos);
       setTimeout(() => {
         isSeekingRef.current = false;
         onSeekEnd();
       }, 500);
     },
-  }), [onSeekStart, onSeekEnd, onSeekCommit, localPosition]);
+  }), [onSeekStart, onSeekEnd, onSeekCommit]);
 
   const progressPct = duration > 0 ? Math.min((localPosition / duration) * 100, 100) : 0;
 
@@ -534,7 +543,7 @@ function PlayerView({ mediaData, onTimeTap, onShare }: PlayerViewProps) {
   useEffect(() => {
     const interval = setInterval(() => {
       if (isSeeking || mediaData.state !== 'playing') return;
-      const duration = mediaData.duration || Infinity;
+      const duration = (mediaData.duration && mediaData.duration > 0) ? mediaData.duration : Number.MAX_SAFE_INTEGER;
       positionRef.current = Math.min(positionRef.current + 1000, duration);
       setDisplayPosition(positionRef.current);
     }, 1000);
@@ -553,7 +562,7 @@ function PlayerView({ mediaData, onTimeTap, onShare }: PlayerViewProps) {
   }, [handleSeekCommit]);
 
   const handleQuickForward = useCallback(() => {
-    const maxDur = mediaData.duration || Infinity;
+    const maxDur = (mediaData.duration && mediaData.duration > 0) ? mediaData.duration : Number.MAX_SAFE_INTEGER;
     const target = Math.min(maxDur, positionRef.current + 10000);
     handleSeekCommit(target);
   }, [handleSeekCommit, mediaData.duration]);
@@ -639,6 +648,15 @@ export default function App() {
   const [showInspector, setShowInspector] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [syncFeedback, setSyncFeedback] = useState<string | null>(null);
+  const syncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (syncTimeoutRef.current) {
+        clearTimeout(syncTimeoutRef.current);
+      }
+    };
+  }, []);
 
   const checkPermission = useCallback(() => {
     try {
@@ -648,6 +666,9 @@ export default function App() {
 
   // Synchronous State Refresh (showcases getState() zero-latency queries)
   const handleSyncState = useCallback(() => {
+    if (syncTimeoutRef.current) {
+      clearTimeout(syncTimeoutRef.current);
+    }
     try {
       const state = MediaSession.getState();
       if (state) {
@@ -656,11 +677,13 @@ export default function App() {
       } else {
         setSyncFeedback('NO SESSION');
       }
-      setTimeout(() => setSyncFeedback(null), 1800);
     } catch (_err) {
       setSyncFeedback('ERROR');
-      setTimeout(() => setSyncFeedback(null), 1800);
     }
+    syncTimeoutRef.current = setTimeout(() => {
+      setSyncFeedback(null);
+      syncTimeoutRef.current = null;
+    }, 1800);
   }, []);
 
   useEffect(() => {
@@ -671,7 +694,12 @@ export default function App() {
       setMediaData(event);
       if (event.title) {
         setHistory((prev) => {
-          if (prev.length > 0 && prev[0].title === event.title && prev[0].artist === event.artist) {
+          if (
+            prev.length > 0 &&
+            prev[0].title === event.title &&
+            prev[0].artist === event.artist &&
+            prev[0].package === event.package
+          ) {
             return prev;
           }
           return [event, ...prev.slice(0, 19)];
@@ -710,7 +738,7 @@ export default function App() {
       <View style={styles.header}>
         <View>
           <Text style={styles.appTitle}>MEDIA LISTENER</Text>
-          <Text style={styles.appSubtitle}>V3.0.9 NATIVE MODULE</Text>
+          <Text style={styles.appSubtitle}>V3.0.10 NATIVE MODULE</Text>
         </View>
 
         {/* Minimalist Action Controls */}
@@ -1032,6 +1060,7 @@ const styles = StyleSheet.create({
   },
   meterBar: {
     width: 2,
+    height: 16,
     borderRadius: 1,
   },
   metaInfo: {

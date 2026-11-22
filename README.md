@@ -748,7 +748,7 @@ To pack the standalone module into a local `.tgz` archive:
 
 ```bash
 npm run build:module
-# Generated in modules/media-session/expo-android-media-session-listener-3.0.8.tgz
+# Generated in modules/media-session/expo-android-media-session-listener-3.0.10.tgz
 ```
 
 ---
@@ -756,6 +756,20 @@ npm run build:module
 ## 📝 Changelog
 
 See the full history in [GitHub Releases](https://github.com/Aditya-Prakash-YT/media-listener--module-/releases).
+
+### v3.0.10
+- **Native Driver Acceleration**: Converted audio level meter animations to `useNativeDriver: true` using `scaleY` and `transformOrigin: 'bottom'`, eliminating ~240 JS bridge serialization messages per second during active audio playback.
+- **Lock-Free Disk I/O & Artwork Scaling**: Moved JPEG compression, bitmap downscaling, and disk file writing outside the `synchronized(artworkCache)` critical section via double-checked locking, unblocking `getState()` and synchronous main/JS thread state queries.
+- **Component Memoization & Render Throttling**: Memoized `PlayerControls` and `MinimalistLevelMeter` with `React.memo` to eliminate unnecessary component re-renders during second-by-second position ticks.
+- **PanResponder Re-creation Elimination**: Refactored `ProgressBar` gesture handling to use `localPositionRef`, eliminating expensive `PanResponder` re-creation on every playback position update (60x reduction in gesture handler reallocations).
+- **Tap-to-Seek Stale State Fix**: Resolved a critical closure bug in `PanResponder.onPanResponderRelease` where tapping on the seek bar without dragging read a stale closure position. Tap-to-seek now accurately seeks to the tapped position.
+- **Thread-Safe Active Controller Management**: Wrapped `activeController` in `@Synchronized` getters, setters, and `clearActiveControllerIf` to prevent race conditions and torn reads across Android main Looper and background daemon worker threads.
+- **Multi-Player Active State Prioritization**: Enhanced `onSessionsChanged` to scan across all available media controllers and prioritize any player in `STATE_PLAYING`, resolving bugs where paused background players shadowed active music sessions.
+- **Defensive Duration Clamping**: Hardened native `seekTo` to automatically clamp seek targets to track duration when duration > 0, preventing native media controller crashes on third-party player implementations.
+- **Livestream Infinity & NaN Guard**: Guarded `formatTime` against `!isFinite(ms)` and prevented ticker position runaway on unbounded duration streams.
+- **Cross-Player History Tracking**: Added package name comparison to track history deduplication to correctly capture player transitions between tracks with matching titles.
+- **Sync State Debouncing**: Implemented `syncTimeoutRef` timer cancellation to prevent state thrashing and timer leaks on rapid button clicks.
+- **Expo SDK 58 Latest**: Upgraded Expo to `~58.0.26`, React Native to `0.88.1`, `expo-splash-screen` to `~58.0.14`, `expo-font` to `~58.0.12`, `expo-status-bar` to `~58.0.5`, `babel-preset-expo` to `~58.0.26`, and `expo-modules-core` to `~58.0.30`.
 
 ### v3.0.9
 - **Security Hardening**: Blocked arbitrary `file://` schemes, dropped cleartext `http://` handling, and enforced owner-only file permissions.

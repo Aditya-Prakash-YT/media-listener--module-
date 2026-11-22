@@ -28,16 +28,24 @@ class MediaSessionService : NotificationListenerService() {
         private const val MAX_STRING_LENGTH = 1000
 
         @Volatile
-        var activeController: MediaController? = null
-            private set
+        private var _activeController: MediaController? = null
+
+        val activeController: MediaController?
+            get() = _activeController
+
+        @Synchronized
+        fun setActiveController(controller: MediaController?) {
+            _activeController = controller
+        }
 
         /**
          * Clears activeController if it matches the dead controller.
-         * Prevents subsequent commands from repeatedly invoking a dead Binder proxy.
+         * Thread-safe check-and-clear prevents subsequent commands from repeatedly invoking a dead Binder proxy.
          */
+        @Synchronized
         fun clearActiveControllerIf(controller: MediaController?) {
-            if (controller != null && activeController == controller) {
-                activeController = null
+            if (controller != null && _activeController == controller) {
+                _activeController = null
             }
         }
 
@@ -104,7 +112,7 @@ class MediaSessionService : NotificationListenerService() {
             controller.unregisterCallback(callback)
         }
         controllerCallbacks.clear()
-        activeController = null
+        setActiveController(null)
     }
 
     private fun onSessionsChanged(controllers: List<MediaController>?) {
@@ -123,7 +131,7 @@ class MediaSessionService : NotificationListenerService() {
         if (activeController != null) {
             val activePkg = try { activeController?.packageName } catch (_: Exception) { null }
             if (activePkg == null || activePkg !in currentPackages) {
-                activeController = null
+                setActiveController(null)
             }
         }
         
@@ -147,14 +155,21 @@ class MediaSessionService : NotificationListenerService() {
             }
         }
         
-        controllers?.firstOrNull()?.let { first ->
+        // Prioritize any controller that is actively playing
+        val playingController = controllers?.firstOrNull {
             try {
-                if (first.playbackState?.state == PlaybackState.STATE_PLAYING) {
-                    activeController = first
-                    emitMediaState(first)
+                it.playbackState?.state == PlaybackState.STATE_PLAYING
+            } catch (_: Exception) { false }
+        } ?: controllers?.firstOrNull()
+
+        playingController?.let { controller ->
+            try {
+                if (controller.playbackState?.state == PlaybackState.STATE_PLAYING) {
+                    setActiveController(controller)
+                    emitMediaState(controller)
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to query state for first controller", e)
+                Log.w(TAG, "Failed to query state for controller", e)
             }
         }
     }
@@ -170,7 +185,7 @@ class MediaSessionService : NotificationListenerService() {
                 val pkg = try { controller.packageName } catch (_: Exception) { "unknown" }
                 Log.d(TAG, "Playback state changed: ${state?.state} for $pkg")
                 if (state?.state == PlaybackState.STATE_PLAYING) {
-                    activeController = controller
+                    setActiveController(controller)
                 }
                 emitMediaState(controller)
             }
@@ -221,8 +236,14 @@ class MediaSessionService : NotificationListenerService() {
         val title = sanitizeString(rawTitle)
         val artist = sanitizeString(rawArtist)
         val album = sanitizeString(rawAlbum)
-        val position = (state?.position ?: 0L).coerceAtLeast(0L)
-        val duration = (metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
+        val rawDuration = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+        val duration = rawDuration.coerceAtLeast(0L)
+        val rawPosition = state?.position ?: 0L
+        val position = if (duration > 0L) {
+            rawPosition.coerceIn(0L, duration)
+        } else {
+            rawPosition.coerceAtLeast(0L)
+        }
 
         getExecutor().execute {
             try {
@@ -250,7 +271,7 @@ class MediaSessionService : NotificationListenerService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        activeController = null
+        setActiveController(null)
         synchronized(this) {
             try {
                 executorService?.shutdown()

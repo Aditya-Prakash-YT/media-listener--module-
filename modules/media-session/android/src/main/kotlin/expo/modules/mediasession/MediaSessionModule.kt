@@ -78,7 +78,17 @@ class MediaSessionModule : Module() {
 
         Function("seekTo") { position: Long ->
             if (position >= 0) {
-                safeTransportAction { it.seekTo(position) }
+                safeTransportAction { controls ->
+                    val duration = try {
+                        MediaSessionService.activeController?.metadata?.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION) ?: -1L
+                    } catch (_: Exception) { -1L }
+                    val targetPos = if (duration > 0L) {
+                        position.coerceIn(0L, duration)
+                    } else {
+                        position
+                    }
+                    controls.seekTo(targetPos)
+                }
             }
         }
 
@@ -118,8 +128,14 @@ class MediaSessionModule : Module() {
             val title = (rawTitle ?: "").take(1000)
             val artist = (rawArtist ?: "").take(1000)
             val album = (rawAlbum ?: "").take(1000)
-            val position = (state?.position ?: 0L).coerceAtLeast(0L)
-            val duration = (metadata?.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION) ?: 0L).coerceAtLeast(0L)
+            val rawDuration = metadata?.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+            val duration = rawDuration.coerceAtLeast(0L)
+            val rawPosition = state?.position ?: 0L
+            val position = if (duration > 0L) {
+                rawPosition.coerceIn(0L, duration)
+            } else {
+                rawPosition.coerceAtLeast(0L)
+            }
 
             // Use shared helper snapshot overload to avoid redundant Binder IPC calls
             val artworkUri = try {

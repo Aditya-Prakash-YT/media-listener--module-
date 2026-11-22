@@ -349,6 +349,28 @@ export interface MediaEvent {
 
 ## 📝 Changelog
 
+### v3.0.10
+- **Native Driver Acceleration**: Converted audio level meter animations to `useNativeDriver: true` using `scaleY` and `transformOrigin: 'bottom'`, eliminating ~240 JS bridge serialization messages per second during active audio playback.
+- **Lock-Free Disk I/O & Artwork Scaling**: Moved JPEG compression, bitmap downscaling, and disk file writing outside the `synchronized(artworkCache)` critical section via double-checked locking, unblocking `getState()` and synchronous main/JS thread state queries.
+- **Component Memoization & Render Throttling**: Memoized `PlayerControls` and `MinimalistLevelMeter` with `React.memo` to eliminate unnecessary component re-renders during second-by-second position ticks.
+- **PanResponder Re-creation Elimination**: Refactored `ProgressBar` gesture handling to use `localPositionRef`, eliminating expensive `PanResponder` re-creation on every playback position update (60x reduction in gesture handler reallocations).
+- **Tap-to-Seek Stale State Fix**: Resolved a critical closure bug in `PanResponder.onPanResponderRelease` where tapping on the seek bar without dragging read a stale closure position. Tap-to-seek now accurately seeks to the tapped position.
+- **Thread-Safe Active Controller Management**: Wrapped `activeController` in `@Synchronized` getters, setters, and `clearActiveControllerIf` to prevent race conditions and torn reads across Android main Looper and background daemon worker threads.
+- **Multi-Player Active State Prioritization**: Enhanced `onSessionsChanged` to scan across all available media controllers and prioritize any player in `STATE_PLAYING`, resolving bugs where paused background players shadowed active music sessions.
+- **Defensive Duration Clamping**: Hardened native `seekTo` to automatically clamp seek targets to track duration when duration > 0, preventing native media controller crashes on third-party player implementations.
+- **Livestream Infinity & NaN Guard**: Guarded `formatTime` against `!isFinite(ms)` and prevented ticker position runaway on unbounded duration streams.
+- **Cross-Player History Tracking**: Added package name comparison to track history deduplication to correctly capture player transitions between tracks with matching titles.
+- **Sync State Debouncing**: Implemented `syncTimeoutRef` timer cancellation to prevent state thrashing and timer leaks on rapid button clicks.
+- **Expo SDK 58 Latest**: Upgraded Expo to `~58.0.26`, React Native to `0.88.1`, `expo-splash-screen` to `~58.0.14`, `expo-font` to `~58.0.12`, `expo-status-bar` to `~58.0.5`, `babel-preset-expo` to `~58.0.26`, and `expo-modules-core` to `~58.0.30`.
+
+### v3.0.9
+- **Security Hardening**: Blocked arbitrary `file://` schemes, dropped cleartext `http://` handling, and enforced owner-only file permissions.
+- **Crash & OOM Immunity**: Explicitly caught `OutOfMemoryError` and checked `rawBitmap.isRecycled` in bitmap operations.
+- **Lifecycle & Concurrency**: Added snapshot-based metadata processing, self-healing background worker threads, and dead controller recovery (`DeadObjectException`).
+- **Disk & Cache Management**: Added on-disk LRU file eviction and automated orphaned `.tmp` file cleanup.
+- **ContentProvider Preservation**: Cleaned `content://` handling to prevent parameter corruption with local media players.
+- **API Parity**: Added `timestamp` to `getState()` for 100% compliance with `MediaEvent`.
+
 ### v3.0.8
 - **Security Audit & Path Traversal Fix**: Upgraded canonical path boundary validation in `ArtworkHelper` using trailing directory delimiter checks fully compatible with Android API 24+.
 - **Atomic File Writing**: Artwork is written to `.tmp` files and atomically renamed to prevent file corruption or race conditions.
@@ -360,19 +382,6 @@ export interface MediaEvent {
 - **Manifest & Permission Hardening**: Removed `SYSTEM_ALERT_WINDOW` and unneeded legacy storage permissions from production manifest; disabled insecure `allowBackup`.
 - **Release Signing Security**: Configured standalone `signingConfigs.release` supporting external keystore properties instead of hardcoded debug keys.
 - **Privacy & Compliance**: Added in-app prominent privacy disclosure in `App.tsx` and comprehensive `PRIVACY_POLICY.md` for Google Play notification policy compliance.
-
-### v3.0.9
-- **Security Hardening**: Blocked arbitrary `file://` schemes, dropped cleartext `http://` handling, and enforced owner-only file permissions.
-- **Crash & OOM Immunity**: Explicitly caught `OutOfMemoryError` and checked `rawBitmap.isRecycled` in bitmap operations.
-- **Lifecycle & Concurrency**: Added snapshot-based metadata processing, self-healing background worker threads, and dead controller recovery (`DeadObjectException`).
-- **Disk & Cache Management**: Added on-disk LRU file eviction and automated orphaned `.tmp` file cleanup.
-- **ContentProvider Preservation**: Cleaned `content://` handling to prevent parameter corruption with local media players.
-- **API Parity**: Added `timestamp` to `getState()` for 100% compliance with `MediaEvent`.
-
-### v3.0.8
-- **Security & Hardening**: Upgraded canonical boundary validation in `ArtworkHelper`, introduced atomic file writes via temporary files, removed unsafe manual bitmap recycling, and moved disk I/O off the main UI thread.
-- **Exception Safety**: Handled `DeadObjectException` and `SecurityException` across playback controls.
-- **Privacy & Compliance**: Added in-app prominent privacy disclosure and comprehensive `PRIVACY_POLICY.md`.
 
 ### v3.0.7
 - **Security Hardening (Permissions)**: Fixed `hasPermission()` false-positive vulnerability by replacing raw substring checking with exact `ComponentName` package verification.

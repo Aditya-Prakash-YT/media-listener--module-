@@ -133,37 +133,45 @@ object ArtworkHelper {
                         rawBitmap
                     }
 
-                    val ts: Long
-                    synchronized(artworkCache) {
+                    val cachedTs = synchronized(artworkCache) {
                         val cache = artworkCache[safePkgName]
                         if (cache != null && cache.signature == signature && targetFile.exists()) {
-                            ts = cache.timestamp
-                        } else {
-                            ts = System.currentTimeMillis()
-                            if (!cacheDir.exists()) {
-                                cacheDir.mkdirs()
-                            }
-                            // Atomic write via temp file to avoid leaving corrupt/partial files
-                            val tempFile = File(cacheDir, "temp_art_${safePkgName}_${ts}.tmp")
-                            try {
-                                tempFile.outputStream().use { stream ->
-                                    bitmap.compress(Bitmap.CompressFormat.JPEG, 80, stream)
-                                }
-                                if (targetFile.exists()) {
-                                    targetFile.delete()
-                                }
-                                if (!tempFile.renameTo(targetFile)) {
-                                    tempFile.copyTo(targetFile, overwrite = true)
-                                    tempFile.delete()
-                                }
-                                // Set owner-only readable permission
-                                targetFile.setReadable(true, true)
-                            } catch (writeEx: Exception) {
-                                tempFile.delete()
-                                throw writeEx
-                            }
-                            artworkCache[safePkgName] = ArtCache(signature, ts)
+                            cache.timestamp
+                        } else null
+                    }
+
+                    val ts: Long = if (cachedTs != null) {
+                        cachedTs
+                    } else {
+                        val newTs = System.currentTimeMillis()
+                        if (!cacheDir.exists()) {
+                            cacheDir.mkdirs()
                         }
+                        // Atomic write via temp file to avoid leaving corrupt/partial files
+                        val tempFile = File(cacheDir, "temp_art_${safePkgName}_${newTs}.tmp")
+                        try {
+                            tempFile.outputStream().use { stream ->
+                                bitmap.compress(Bitmap.CompressFormat.JPEG, 80, stream)
+                            }
+                            tempFile.setReadable(true, true)
+                            tempFile.setWritable(true, true)
+                            if (targetFile.exists()) {
+                                targetFile.delete()
+                            }
+                            if (!tempFile.renameTo(targetFile)) {
+                                tempFile.copyTo(targetFile, overwrite = true)
+                                tempFile.delete()
+                            }
+                            // Set owner-only readable permission
+                            targetFile.setReadable(true, true)
+                        } catch (writeEx: Exception) {
+                            tempFile.delete()
+                            throw writeEx
+                        }
+                        synchronized(artworkCache) {
+                            artworkCache[safePkgName] = ArtCache(signature, newTs)
+                        }
+                        newTs
                     }
 
                     return "file://${targetFile.absolutePath}?ts=$ts"
