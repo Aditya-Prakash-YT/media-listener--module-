@@ -10,6 +10,10 @@ object MediaEventManager {
         listenerRef.set(callback)
     }
 
+    fun hasListener(): Boolean {
+        return listenerRef.get() != null
+    }
+
     fun emitEvent(data: Bundle) {
         listenerRef.get()?.invoke(data)
     }

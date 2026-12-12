@@ -201,7 +201,7 @@ function SeekModal({ visible, duration, onSeek, onClose }: SeekModalProps) {
             style={styles.modalInput}
             placeholder="0:00"
             placeholderTextColor={COLORS.muted}
-            keyboardType="numeric"
+            keyboardType={Platform.OS === 'ios' ? 'numbers-and-punctuation' : 'default'}
             value={seekToTime}
             onChangeText={setSeekToTime}
             autoFocus
@@ -433,6 +433,16 @@ function ProgressBar({
   const localPositionRef = useRef(localPosition);
   localPositionRef.current = localPosition;
 
+  const seekTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (seekTimerRef.current) {
+        clearTimeout(seekTimerRef.current);
+      }
+    };
+  }, []);
+
   const panResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
@@ -472,14 +482,24 @@ function ProgressBar({
         const pct = Math.max(0, Math.min(1, relativeX / width));
         targetPos = Math.floor(pct * durationRef.current);
       } else {
-        targetPos = localPositionRef.current;
+        const relativeX = evt.nativeEvent.pageX - pageX;
+        if (width > 0 && relativeX >= 0 && relativeX <= width) {
+          const pct = Math.max(0, Math.min(1, relativeX / width));
+          targetPos = Math.floor(pct * durationRef.current);
+        } else {
+          targetPos = localPositionRef.current;
+        }
       }
       onSeekCommit(targetPos);
       localPositionRef.current = targetPos;
       setLocalPosition(targetPos);
-      setTimeout(() => {
+      if (seekTimerRef.current) {
+        clearTimeout(seekTimerRef.current);
+      }
+      seekTimerRef.current = setTimeout(() => {
         isSeekingRef.current = false;
         onSeekEnd();
+        seekTimerRef.current = null;
       }, 500);
     },
   }), [onSeekStart, onSeekEnd, onSeekCommit]);
@@ -688,6 +708,7 @@ export default function App() {
 
   useEffect(() => {
     checkPermission();
+    handleSyncState();
 
     // Event Subscription
     const mediaSub = MediaSession.addMediaListener((event) => {

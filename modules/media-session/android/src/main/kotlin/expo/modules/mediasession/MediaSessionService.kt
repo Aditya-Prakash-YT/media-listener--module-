@@ -4,20 +4,24 @@ import android.content.ComponentName
 import android.content.Context
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.util.Log
 
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 class MediaSessionService : NotificationListenerService() {
     private var sessionManager: MediaSessionManager? = null
-    private val controllerCallbacks = mutableMapOf<MediaController, MediaController.Callback>()
+    // Key by MediaSession.Token for reliable identity and hashcode semantics
+    private val controllerCallbacks = mutableMapOf<MediaSession.Token, Pair<MediaController, MediaController.Callback>>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -91,25 +95,34 @@ class MediaSessionService : NotificationListenerService() {
         super.onListenerConnected()
         Log.d(TAG, "Listener connected")
         
-        sessionManager = getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+        sessionManager = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
         val componentName = ComponentName(this, MediaSessionService::class.java)
         
-        sessionManager?.addOnActiveSessionsChangedListener(sessionsListener, componentName)
-        
-        val controllers = sessionManager?.getActiveSessions(componentName)
-        onSessionsChanged(controllers)
+        try {
+            sessionManager?.addOnActiveSessionsChangedListener(sessionsListener, componentName)
+            val controllers = sessionManager?.getActiveSessions(componentName)
+            onSessionsChanged(controllers)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error initializing active session listener", e)
+        }
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         Log.d(TAG, "Listener disconnected")
-        
-        sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
-        
-        // Safe copy to avoid ConcurrentModificationException
-        val entries = controllerCallbacks.entries.toList()
+        cleanupListeners()
+    }
+
+    private fun cleanupListeners() {
+        try {
+            sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
+        } catch (_: Exception) {}
+
+        val entries = controllerCallbacks.values.toList()
         entries.forEach { (controller, callback) ->
-            controller.unregisterCallback(callback)
+            try {
+                controller.unregisterCallback(callback)
+            } catch (_: Exception) {}
         }
         controllerCallbacks.clear()
         setActiveController(null)
@@ -118,63 +131,60 @@ class MediaSessionService : NotificationListenerService() {
     private fun onSessionsChanged(controllers: List<MediaController>?) {
         Log.d(TAG, "Sessions changed: ${controllers?.size ?: 0} active")
         
-        // Defensively extract package names to avoid crashing on dead controller Binder proxies
-        val currentPackages = controllers?.mapNotNull {
-            try { it.packageName } catch (_: Exception) { null }
+        val currentTokens = controllers?.mapNotNull {
+            try { it.sessionToken } catch (_: Exception) { null }
         }?.toSet() ?: emptySet()
 
-        val registeredPackages = controllerCallbacks.keys.mapNotNull {
-            try { it.packageName } catch (_: Exception) { null }
-        }?.toSet() ?: emptySet()
-
-        // Clear activeController if its package is no longer active to prevent stale references
+        // Clear activeController if its session is no longer in current sessions
         if (activeController != null) {
-            val activePkg = try { activeController?.packageName } catch (_: Exception) { null }
-            if (activePkg == null || activePkg !in currentPackages) {
+            val activeToken = try { activeController?.sessionToken } catch (_: Exception) { null }
+            if (activeToken == null || activeToken !in currentTokens) {
                 setActiveController(null)
             }
         }
         
-        // Safe removal — snapshot keys first to avoid ConcurrentModificationException
-        val toRemove = controllerCallbacks.keys.filter { controller ->
-            val pkg = try { controller.packageName } catch (_: Exception) { null }
-            pkg == null || pkg !in currentPackages
-        }
-        toRemove.forEach { controller ->
-            controllerCallbacks.remove(controller)?.let { callback ->
+        // Remove callbacks for sessions that are no longer active
+        val toRemove = controllerCallbacks.keys.filter { token -> token !in currentTokens }
+        toRemove.forEach { token ->
+            controllerCallbacks.remove(token)?.let { (controller, callback) ->
                 try {
                     controller.unregisterCallback(callback)
                 } catch (_: Exception) {}
             }
         }
         
+        // Register callback for newly discovered sessions
         controllers?.forEach { controller ->
-            val pkg = try { controller.packageName } catch (_: Exception) { null }
-            if (pkg != null && pkg !in registeredPackages) {
-                registerControllerCallback(controller)
+            val token = try { controller.sessionToken } catch (_: Exception) { null }
+            if (token != null && !controllerCallbacks.containsKey(token)) {
+                registerControllerCallback(controller, token)
             }
         }
         
-        // Prioritize any controller that is actively playing
+        // Prioritize any controller that is actively playing.
+        // If none is playing, retain activeController if still in the list, or fall back to the first available controller.
+        // This ensures activeController is bound even if all players are paused, allowing play() to resume playback.
         val playingController = controllers?.firstOrNull {
             try {
                 it.playbackState?.state == PlaybackState.STATE_PLAYING
             } catch (_: Exception) { false }
-        } ?: controllers?.firstOrNull()
+        }
 
-        playingController?.let { controller ->
+        val chosenController = playingController
+            ?: controllers?.firstOrNull { it.sessionToken == activeController?.sessionToken }
+            ?: controllers?.firstOrNull()
+
+        chosenController?.let { controller ->
             try {
-                if (controller.playbackState?.state == PlaybackState.STATE_PLAYING) {
-                    setActiveController(controller)
-                    emitMediaState(controller)
-                }
+                setActiveController(controller)
+                emitMediaState(controller)
             } catch (e: Exception) {
-                Log.w(TAG, "Failed to query state for controller", e)
+                Log.w(TAG, "Failed to query state for chosen controller", e)
             }
         }
     }
 
-    private fun registerControllerCallback(controller: MediaController) {
+    private fun registerControllerCallback(controller: MediaController, token: MediaSession.Token) {
         val callback = object : MediaController.Callback() {
             override fun onMetadataChanged(metadata: MediaMetadata?) {
                 Log.d(TAG, "Metadata changed for ${try { controller.packageName } catch (_: Exception) { "unknown" }}")
@@ -184,7 +194,7 @@ class MediaSessionService : NotificationListenerService() {
             override fun onPlaybackStateChanged(state: PlaybackState?) {
                 val pkg = try { controller.packageName } catch (_: Exception) { "unknown" }
                 Log.d(TAG, "Playback state changed: ${state?.state} for $pkg")
-                if (state?.state == PlaybackState.STATE_PLAYING) {
+                if (state?.state == PlaybackState.STATE_PLAYING || activeController == null) {
                     setActiveController(controller)
                 }
                 emitMediaState(controller)
@@ -193,7 +203,7 @@ class MediaSessionService : NotificationListenerService() {
 
         try {
             controller.registerCallback(callback, mainHandler)
-            controllerCallbacks[controller] = callback
+            controllerCallbacks[token] = Pair(controller, callback)
             Log.d(TAG, "Registered callback for ${try { controller.packageName } catch (_: Exception) { "unknown" }}")
         } catch (e: Exception) {
             Log.w(TAG, "Failed to register callback for controller", e)
@@ -238,40 +248,55 @@ class MediaSessionService : NotificationListenerService() {
         val album = sanitizeString(rawAlbum)
         val rawDuration = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
         val duration = rawDuration.coerceAtLeast(0L)
-        val rawPosition = state?.position ?: 0L
+
+        // Accurately extrapolate current position based on elapsed realtime since last update
+        val rawPosition = state?.let { s ->
+            var pos = s.position
+            if (s.state == PlaybackState.STATE_PLAYING && s.lastPositionUpdateTime > 0L) {
+                val delta = SystemClock.elapsedRealtime() - s.lastPositionUpdateTime
+                val speed = if (s.playbackSpeed > 0f) s.playbackSpeed else 1.0f
+                pos += (delta * speed).toLong()
+            }
+            pos
+        } ?: 0L
+
         val position = if (duration > 0L) {
             rawPosition.coerceIn(0L, duration)
         } else {
             rawPosition.coerceAtLeast(0L)
         }
 
-        getExecutor().execute {
-            try {
-                // Disk I/O and JPEG compression safely performed in background on captured snapshot
-                val artworkUri = ArtworkHelper.resolveArtworkUri(pkg, metadata, cacheDir)
+        try {
+            getExecutor().execute {
+                try {
+                    // Disk I/O and JPEG compression safely performed in background on captured snapshot
+                    val artworkUri = ArtworkHelper.resolveArtworkUri(pkg, metadata, cacheDir)
 
-                val bundle = Bundle().apply {
-                    putString("package", pkg)
-                    putString("title", title)
-                    putString("artist", artist)
-                    putString("album", album)
-                    putString("state", stateString)
-                    putString("artworkUri", artworkUri)
-                    putLong("position", position)
-                    putLong("duration", duration)
-                    putLong("timestamp", System.currentTimeMillis())
+                    val bundle = Bundle().apply {
+                        putString("package", pkg)
+                        putString("title", title)
+                        putString("artist", artist)
+                        putString("album", album)
+                        putString("state", stateString)
+                        putString("artworkUri", artworkUri)
+                        putLong("position", position)
+                        putLong("duration", duration)
+                        putLong("timestamp", System.currentTimeMillis())
+                    }
+
+                    MediaEventManager.emitEvent(bundle)
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Error resolving artwork or emitting state in background", t)
                 }
-
-                MediaEventManager.emitEvent(bundle)
-            } catch (t: Throwable) {
-                Log.e(TAG, "Error resolving artwork or emitting state in background", t)
             }
+        } catch (e: RejectedExecutionException) {
+            Log.w(TAG, "Background executor rejected task (shutting down)", e)
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        setActiveController(null)
+        cleanupListeners()
         synchronized(this) {
             try {
                 executorService?.shutdown()

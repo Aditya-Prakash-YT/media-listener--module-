@@ -5,13 +5,16 @@ import expo.modules.kotlin.modules.ModuleDefinition
 import android.content.ComponentName
 import android.content.Intent
 import android.provider.Settings
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.media.session.PlaybackState
 import android.util.Log
 
 class MediaSessionModule : Module() {
     companion object {
         private const val TAG = "MediaSessionModule"
+        private const val MAX_SEEK_POSITION = 86400000L // 24 hours max bounds
     }
 
     override fun definition() = ModuleDefinition {
@@ -21,6 +24,19 @@ class MediaSessionModule : Module() {
 
         Function("requestPermission") {
             try {
+                // On Android 11+ (API 30+), try opening directly to this app's notification listener toggle
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val directIntent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).apply {
+                        val component = ComponentName(context, MediaSessionService::class.java).flattenToString()
+                        putExtra(Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME, component)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (directIntent.resolveActivity(context.packageManager) != null) {
+                        context.startActivity(directIntent)
+                        return@Function
+                    }
+                }
+
                 val intent = Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if (intent.resolveActivity(context.packageManager) != null) {
@@ -77,7 +93,7 @@ class MediaSessionModule : Module() {
         }
 
         Function("seekTo") { position: Long ->
-            if (position >= 0) {
+            if (position in 0L..MAX_SEEK_POSITION) {
                 safeTransportAction { controls ->
                     val duration = try {
                         MediaSessionService.activeController?.metadata?.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION) ?: -1L
@@ -130,18 +146,29 @@ class MediaSessionModule : Module() {
             val album = (rawAlbum ?: "").take(1000)
             val rawDuration = metadata?.getLong(android.media.MediaMetadata.METADATA_KEY_DURATION) ?: 0L
             val duration = rawDuration.coerceAtLeast(0L)
-            val rawPosition = state?.position ?: 0L
+
+            // Extrapolate position in real-time based on elapsed realtime clock
+            val rawPosition = state?.let { s ->
+                var pos = s.position
+                if (s.state == PlaybackState.STATE_PLAYING && s.lastPositionUpdateTime > 0L) {
+                    val delta = SystemClock.elapsedRealtime() - s.lastPositionUpdateTime
+                    val speed = if (s.playbackSpeed > 0f) s.playbackSpeed else 1.0f
+                    pos += (delta * speed).toLong()
+                }
+                pos
+            } ?: 0L
+
             val position = if (duration > 0L) {
                 rawPosition.coerceIn(0L, duration)
             } else {
                 rawPosition.coerceAtLeast(0L)
             }
 
-            // Use shared helper snapshot overload to avoid redundant Binder IPC calls
+            // Fast non-blocking lookup for cached artwork to keep getState() instant and avoid UI thread jank
             val artworkUri = try {
-                ArtworkHelper.resolveArtworkUri(pkg, metadata, context.cacheDir)
+                ArtworkHelper.getCachedArtworkUri(pkg, metadata, context.cacheDir)
             } catch (e: Exception) {
-                Log.e(TAG, "Error resolving artwork in getState", e)
+                Log.e(TAG, "Error resolving cached artwork in getState", e)
                 null
             }
 

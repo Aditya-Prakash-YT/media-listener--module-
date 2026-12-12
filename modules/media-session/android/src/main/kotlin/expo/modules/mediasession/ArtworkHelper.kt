@@ -24,8 +24,11 @@ object ArtworkHelper {
     // Ensures orphaned temp file cleanup runs at most once per process
     private val tempCleanupDone = java.util.concurrent.atomic.AtomicBoolean(false)
 
+    // Dedicated lock for coordinating disk writing and temp file operations
+    private val diskWriteLock = Any()
+
     // Thread-safe bounded LRU cache to prevent unbounded memory growth.
-    // Deletes on-disk artwork files when evicting entries to prevent disk accumulation (SEC-05).
+    // Deletes on-disk artwork files when evicting entries to prevent disk accumulation.
     private val artworkCache = object : LinkedHashMap<String, ArtCache>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ArtCache>?): Boolean {
             if (size > MAX_CACHE_ENTRIES && eldest != null) {
@@ -52,6 +55,75 @@ object ArtworkHelper {
         } catch (_: Exception) { /* best-effort cleanup */ }
     }
 
+    private fun sanitizePkgName(rawPkg: String?): String {
+        val safe = (rawPkg ?: "unknown")
+            .replace(Regex("[^a-zA-Z0-9._]"), "_")
+            .replace("..", "_")
+            .take(128)
+            .ifEmpty { "unknown" }
+        return safe
+    }
+
+    private fun validateCanonicalPath(cacheDir: File, targetFile: File): Boolean {
+        return try {
+            val cacheCanonical = cacheDir.canonicalPath
+            val targetCanonical = targetFile.canonicalPath
+            val cachePrefix = if (cacheCanonical.endsWith(File.separator)) cacheCanonical else cacheCanonical + File.separator
+            targetCanonical.startsWith(cachePrefix)
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Fast non-blocking lookup for currently cached artwork URI.
+     * Returns a valid URI if already cached or available without heavy compression.
+     * Returns null if uncompressed bitmap needs background processing.
+     */
+    fun getCachedArtworkUri(packageName: String?, metadata: MediaMetadata?, cacheDir: File): String? {
+        if (metadata == null) return null
+
+        val safePkgName = sanitizePkgName(packageName)
+        val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
+        val album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
+        val signature = "$title|$album"
+
+        val targetFile = File(cacheDir, "album_art_$safePkgName.jpg")
+
+        // 1. Check existing disk cache
+        val cachedTs = synchronized(artworkCache) {
+            val cache = artworkCache[safePkgName]
+            if (cache != null && cache.signature == signature && targetFile.exists()) {
+                cache.timestamp
+            } else null
+        }
+
+        if (cachedTs != null) {
+            return "file://${targetFile.absolutePath}?ts=$cachedTs"
+        }
+
+        // 2. Fallback to external URI if present (instant, no bitmap compression needed)
+        val artUriStr = try {
+            metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ART_URI)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_ART_URI)
+        } catch (_: Exception) {
+            null
+        }
+
+        if (!artUriStr.isNullOrBlank()) {
+            val trimmedUri = artUriStr.trim()
+            if (!trimmedUri.contains('\n') && !trimmedUri.contains('\r')) {
+                val parsedUri = android.net.Uri.parse(trimmedUri)
+                val scheme = parsedUri.scheme?.lowercase()
+                if (scheme == "https" || scheme == "content") {
+                    return trimmedUri
+                }
+            }
+        }
+
+        return null
+    }
+
     /**
      * Resolve artwork URI for a media controller safely.
      * Extracts metadata defensively and delegates to snapshot-based resolution.
@@ -70,18 +142,16 @@ object ArtworkHelper {
 
     /**
      * Resolve artwork URI from a captured metadata snapshot.
-     * Prevents race conditions and avoids cross-thread Binder IPC calls.
+     * Thread-safe against race conditions and avoids cross-thread Binder IPC calls.
      */
     fun resolveArtworkUri(packageName: String?, metadata: MediaMetadata?, cacheDir: File): String? {
         if (metadata == null) return null
 
-        // Store cache directory reference for LRU eviction disk cleanup and clean orphaned temp files
         lastCacheDir = cacheDir
         cleanupOrphanedTempFiles(cacheDir)
 
         val rawPkg = packageName ?: "unknown"
-        // Strict alphanumeric + underscores/dots, truncated to 128 chars to avoid OS filename overflow
-        val safePkgName = rawPkg.filter { it.isLetterOrDigit() || it == '.' || it == '_' }.take(128).ifEmpty { "unknown" }
+        val safePkgName = sanitizePkgName(packageName)
 
         val title = metadata.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
         val album = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
@@ -89,17 +159,8 @@ object ArtworkHelper {
 
         val targetFile = File(cacheDir, "album_art_$safePkgName.jpg")
 
-        // Strict canonical path boundary check against directory traversal (API 24+ compatible)
-        try {
-            val cacheCanonical = cacheDir.canonicalPath
-            val targetCanonical = targetFile.canonicalPath
-            val cachePrefix = if (cacheCanonical.endsWith(File.separator)) cacheCanonical else cacheCanonical + File.separator
-            if (!targetCanonical.startsWith(cachePrefix)) {
-                Log.w(TAG, "Path traversal attempt blocked for package: $rawPkg")
-                return null
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to validate canonical path for package: $rawPkg", e)
+        if (!validateCanonicalPath(cacheDir, targetFile)) {
+            Log.w(TAG, "Path traversal attempt blocked for package: $rawPkg")
             return null
         }
 
@@ -116,6 +177,18 @@ object ArtworkHelper {
             if (rawBitmap != null && !rawBitmap.isRecycled) {
                 var scaledBitmap: Bitmap? = null
                 try {
+                    // Fast path check under lock
+                    val cachedTs = synchronized(artworkCache) {
+                        val cache = artworkCache[safePkgName]
+                        if (cache != null && cache.signature == signature && targetFile.exists()) {
+                            cache.timestamp
+                        } else null
+                    }
+
+                    if (cachedTs != null) {
+                        return "file://${targetFile.absolutePath}?ts=$cachedTs"
+                    }
+
                     // Downscale large bitmaps to prevent OOM and reduce compression time
                     val bitmap = if (rawBitmap.width > MAX_ARTWORK_DIMENSION || rawBitmap.height > MAX_ARTWORK_DIMENSION) {
                         val ratio = minOf(
@@ -133,51 +206,51 @@ object ArtworkHelper {
                         rawBitmap
                     }
 
-                    val cachedTs = synchronized(artworkCache) {
-                        val cache = artworkCache[safePkgName]
-                        if (cache != null && cache.signature == signature && targetFile.exists()) {
-                            cache.timestamp
-                        } else null
-                    }
-
-                    val ts: Long = if (cachedTs != null) {
-                        cachedTs
-                    } else {
-                        val newTs = System.currentTimeMillis()
-                        if (!cacheDir.exists()) {
-                            cacheDir.mkdirs()
+                    // Synchronize file writing to prevent concurrent delete/rename races
+                    val ts: Long = synchronized(diskWriteLock) {
+                        // Double check cache under write lock
+                        val recheckTs = synchronized(artworkCache) {
+                            val cache = artworkCache[safePkgName]
+                            if (cache != null && cache.signature == signature && targetFile.exists()) {
+                                cache.timestamp
+                            } else null
                         }
-                        // Atomic write via temp file to avoid leaving corrupt/partial files
-                        val tempFile = File(cacheDir, "temp_art_${safePkgName}_${newTs}.tmp")
-                        try {
-                            tempFile.outputStream().use { stream ->
-                                bitmap.compress(Bitmap.CompressFormat.JPEG, 80, stream)
+                        if (recheckTs != null) {
+                            recheckTs
+                        } else {
+                            val newTs = System.currentTimeMillis()
+                            if (!cacheDir.exists()) {
+                                cacheDir.mkdirs()
                             }
-                            tempFile.setReadable(true, true)
-                            tempFile.setWritable(true, true)
-                            if (targetFile.exists()) {
-                                targetFile.delete()
-                            }
-                            if (!tempFile.renameTo(targetFile)) {
-                                tempFile.copyTo(targetFile, overwrite = true)
+                            val tempFile = File(cacheDir, "temp_art_${safePkgName}_${newTs}.tmp")
+                            try {
+                                tempFile.outputStream().use { stream ->
+                                    bitmap.compress(Bitmap.CompressFormat.JPEG, 80, stream)
+                                }
+                                tempFile.setReadable(true, true)
+                                tempFile.setWritable(true, true)
+                                if (targetFile.exists()) {
+                                    targetFile.delete()
+                                }
+                                if (!tempFile.renameTo(targetFile)) {
+                                    tempFile.copyTo(targetFile, overwrite = true)
+                                    tempFile.delete()
+                                }
+                                targetFile.setReadable(true, true)
+                            } catch (writeEx: Exception) {
                                 tempFile.delete()
+                                throw writeEx
                             }
-                            // Set owner-only readable permission
-                            targetFile.setReadable(true, true)
-                        } catch (writeEx: Exception) {
-                            tempFile.delete()
-                            throw writeEx
+                            synchronized(artworkCache) {
+                                artworkCache[safePkgName] = ArtCache(signature, newTs)
+                            }
+                            newTs
                         }
-                        synchronized(artworkCache) {
-                            artworkCache[safePkgName] = ArtCache(signature, newTs)
-                        }
-                        newTs
                     }
 
                     return "file://${targetFile.absolutePath}?ts=$ts"
                 } finally {
-                    // Recycle ONLY locally allocated scaledBitmap.
-                    // DO NOT call rawBitmap.recycle() - rawBitmap belongs to MediaMetadata system parcel!
+                    // Recycle ONLY locally allocated scaledBitmap
                     scaledBitmap?.recycle()
                 }
             }
@@ -192,41 +265,26 @@ object ArtworkHelper {
 
             if (!artUriStr.isNullOrBlank()) {
                 val trimmedUri = artUriStr.trim()
-                // Reject control characters or newlines
                 if (trimmedUri.contains('\n') || trimmedUri.contains('\r')) {
                     Log.w(TAG, "Rejected artwork URI with control characters for package $rawPkg")
                     return null
                 }
 
-                // Validate URI scheme to block arbitrary or dangerous schemes
                 val parsedUri = android.net.Uri.parse(trimmedUri)
                 val scheme = parsedUri.scheme?.lowercase()
 
-                // SEC-01/SEC-02: Only allow https and content URIs from external metadata.
-                // Blocks cleartext http and arbitrary local file:// URIs.
                 if (scheme == "https") {
-                    val ts: Long
-                    synchronized(artworkCache) {
-                        val cache = artworkCache[safePkgName]
-                        if (cache != null && cache.signature == signature) {
-                            ts = cache.timestamp
-                        } else {
-                            ts = System.currentTimeMillis()
-                            artworkCache[safePkgName] = ArtCache(signature, ts)
-                        }
-                    }
-                    val separator = if (trimmedUri.contains("?")) "&" else "?"
-                    return "$trimmedUri${separator}ts=$ts"
+                    // Return valid https URI cleanly without appending query parameters
+                    // Appending ?ts= breaks pre-signed URLs and disables HTTP caching on CDNs
+                    return trimmedUri
                 } else if (scheme == "content") {
-                    // Pass content:// URIs cleanly without appending query parameters
-                    // to prevent breaking ContentUris.parseId() in Android ContentProviders
+                    // Pass content:// URIs cleanly without query modifications
                     return trimmedUri
                 } else {
                     Log.w(TAG, "Rejected artwork URI with disallowed scheme '$scheme' for package $rawPkg (only https and content are permitted)")
                 }
             }
         } catch (oom: OutOfMemoryError) {
-            // SEC-03: OutOfMemoryError is a java.lang.Error, not Exception.
             Log.e(TAG, "OutOfMemoryError resolving artwork for $rawPkg", oom)
         } catch (t: Throwable) {
             Log.e(TAG, "Error resolving artwork for $rawPkg", t)
